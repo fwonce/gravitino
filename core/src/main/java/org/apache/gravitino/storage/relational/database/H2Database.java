@@ -40,15 +40,18 @@ public class H2Database implements JDBCDatabase {
   private String h2ConnectionUri;
   private String username;
   private String password;
+  private String storagePath;
+  private Thread shutdownHook;
 
   @Override
   public void initialize(Config config) {
     this.h2ConnectionUri = startH2Database(config);
+    registerShutdownHook();
   }
 
   public String startH2Database(Config config) {
     String gravitinoHome = System.getenv("GRAVITINO_HOME");
-    String storagePath = getStoragePath(config);
+    this.storagePath = getStoragePath(config);
     String originalJDBCUrl = config.get(Configs.ENTITY_RELATIONAL_JDBC_BACKEND_URL);
     this.username = config.get(Configs.ENTITY_RELATIONAL_JDBC_BACKEND_USER);
     this.password = config.get(Configs.ENTITY_RELATIONAL_JDBC_BACKEND_PASSWORD);
@@ -121,6 +124,91 @@ public class H2Database implements JDBCDatabase {
     } catch (Exception e) {
       LOG.error("Failed to shutdown H2 database.", e);
       throw new RuntimeException("Failed to shutdown H2 database.", e);
+    } finally {
+      cleanupH2Files();
+      removeShutdownHook();
+    }
+  }
+
+  /**
+   * Register a shutdown hook to clean up H2 database files when JVM exits.
+   * This ensures that temporary H2 files are cleaned up even if the application
+   * exits unexpectedly or tests fail without proper cleanup.
+   */
+  private void registerShutdownHook() {
+    shutdownHook = new Thread(() -> {
+      LOG.info("Shutdown hook triggered, cleaning up H2 database files at: {}", storagePath);
+      try {
+        // Try to shutdown the database gracefully first
+        if (h2ConnectionUri != null && username != null && password != null) {
+          try (Connection connection = DriverManager.getConnection(h2ConnectionUri, username, password);
+               Statement statement = connection.createStatement()) {
+            statement.execute("SHUTDOWN");
+            LOG.info("H2 database shutdown command executed successfully.");
+          } catch (Exception e) {
+            LOG.debug("Could not execute SHUTDOWN command in shutdown hook (database may already be closed): {}", e.getMessage());
+          }
+        }
+      } finally {
+        // Always attempt to clean up files
+        cleanupH2Files();
+      }
+    }, "h2-cleanup-hook");
+
+    Runtime.getRuntime().addShutdownHook(shutdownHook);
+    LOG.debug("Registered shutdown hook for H2 database cleanup");
+  }
+
+  /**
+   * Remove the shutdown hook if it was registered.
+   * This is called during normal close() to prevent duplicate cleanup.
+   */
+  private void removeShutdownHook() {
+    if (shutdownHook != null) {
+      try {
+        Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        LOG.debug("Removed shutdown hook for H2 database cleanup");
+      } catch (IllegalStateException e) {
+        // Shutdown already in progress, ignore
+        LOG.debug("Could not remove shutdown hook (shutdown may be in progress)");
+      }
+      shutdownHook = null;
+    }
+  }
+
+  /**
+   * Clean up H2 database files from the storage path.
+   * H2 creates several files with extensions: .mv.db, .trace.db, .lock.db
+   */
+  private void cleanupH2Files() {
+    if (storagePath == null) {
+      LOG.debug("Storage path is null, skipping H2 file cleanup");
+      return;
+    }
+
+    try {
+      File storageFile = new File(storagePath);
+      File parentDir = storageFile.getParentFile();
+      String baseName = storageFile.getName();
+
+      if (parentDir != null && parentDir.exists()) {
+        // H2 creates files with extensions: .mv.db, .trace.db, .lock.db, etc.
+        String[] extensions = {".mv.db", ".trace.db", ".lock.db", ".h2.db"};
+        for (String ext : extensions) {
+          File fileToDelete = new File(parentDir, baseName + ext);
+          if (fileToDelete.exists()) {
+            if (fileToDelete.delete()) {
+              LOG.info("Deleted H2 database file: {}", fileToDelete.getAbsolutePath());
+            } else {
+              LOG.warn("Failed to delete H2 database file: {}", fileToDelete.getAbsolutePath());
+            }
+          }
+        }
+      } else {
+        LOG.debug("Parent directory does not exist or storage path is invalid: {}", storagePath);
+      }
+    } catch (Exception e) {
+      LOG.warn("Error cleaning up H2 database files at {}: {}", storagePath, e.getMessage());
     }
   }
 }
