@@ -72,6 +72,7 @@ public class ContainerSuite implements Closeable {
   private static volatile Map<PGImageName, PostgreSQLContainer> pgContainerMap =
       new EnumMap<>(PGImageName.class);
   private static volatile OceanBaseContainer oceanBaseContainer;
+  private static volatile ClickHouseContainer clickHouseContainer;
 
   private static volatile GravitinoLocalStackContainer gravitinoLocalStackContainer;
 
@@ -215,7 +216,7 @@ public class ContainerSuite implements Closeable {
     }
   }
 
-  public void startKerberosHiveContainer() {
+  public void startKerberosHiveContainer(Map<String, String> envVars) {
     if (kerberosHiveContainer == null) {
       synchronized (ContainerSuite.class) {
         if (kerberosHiveContainer == null) {
@@ -225,6 +226,7 @@ public class ContainerSuite implements Closeable {
               HiveContainer.builder()
                   .withHostName("gravitino-ci-kerberos-hive")
                   .withKerberosEnabled(true)
+                  .withEnvVars(envVars)
                   .withNetwork(network);
           HiveContainer container = closer.register(hiveBuilder.build());
           container.start();
@@ -232,6 +234,10 @@ public class ContainerSuite implements Closeable {
         }
       }
     }
+  }
+
+  public void startKerberosHiveContainer() {
+    startKerberosHiveContainer(ImmutableMap.of());
   }
 
   public void startSQLBaseAuthHiveContainer(Map<String, String> envVars) {
@@ -501,6 +507,37 @@ public class ContainerSuite implements Closeable {
     }
   }
 
+  public void startClickHouseContainer(TestDatabaseName testDatabaseName) {
+    if (clickHouseContainer == null) {
+      synchronized (ContainerSuite.class) {
+        if (clickHouseContainer == null) {
+          initIfNecessary();
+          // Start ClickHouse container
+          ClickHouseContainer.Builder clickHouseBuilder =
+              ClickHouseContainer.builder()
+                  .withHostName("gravitino-ci-clickhouse")
+                  .withEnvVars(
+                      ImmutableMap.<String, String>builder()
+                          .put("CLICKHOUSE_PASSWORD", ClickHouseContainer.PASSWORD)
+                          .build())
+                  .withExposePorts(ImmutableSet.of(ClickHouseContainer.CLICKHOUSE_PORT))
+                  .withNetwork(network);
+
+          ClickHouseContainer container = closer.register(clickHouseBuilder.build());
+          container.start();
+          clickHouseContainer = container;
+        }
+      }
+    }
+    synchronized (ClickHouseContainer.class) {
+      clickHouseContainer.createDatabase(testDatabaseName);
+    }
+  }
+
+  public ClickHouseContainer getClickHouseContainer() {
+    return clickHouseContainer;
+  }
+
   public GravitinoLocalStackContainer getLocalStackContainer() {
     return gravitinoLocalStackContainer;
   }
@@ -647,8 +684,7 @@ public class ContainerSuite implements Closeable {
       }
     }
 
-    com.github.dockerjava.api.model.Network.Ipam.Config ipamConfig =
-        new com.github.dockerjava.api.model.Network.Ipam.Config();
+    Config ipamConfig = new Config();
     ipamConfig
         .withSubnet(CONTAINER_NETWORK_SUBNET)
         .withGateway(CONTAINER_NETWORK_GATEWAY)
